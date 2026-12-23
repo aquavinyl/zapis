@@ -71,9 +71,24 @@ function vzorky(f) {
   if (bezi && !konec) { $('kruh').style.boxShadow = hraje.length ? 'none' : '0 0 0 ' + Math.round(Math.min(1, max * 4) * 22) + 'px rgba(0,114,188,.2)'; posli({ realtimeInput: { audio: { data: b64(o.buffer), mimeType: 'audio/pcm;rate=16000' } } }); }
 }
 
+// Displej má během rozhovoru svítit. Po zamčení zámek zaniká, proto se žádá znovu.
+var chceme = false, bezZamku = false;
+async function svit() {
+  if (!chceme || document.visibilityState !== 'visible' || (zamek && !zamek.released)) return;
+  try { zamek = await navigator.wakeLock.request('screen'); bezZamku = false; } catch (e) { zamek = null; bezZamku = true; }
+}
+document.addEventListener('visibilitychange', function () {
+  if (document.visibilityState !== 'visible' || !chceme || konec) return;
+  svit();
+  var zive = mic && mic.getTracks().every(function (t) { return t.readyState === 'live' && !t.muted; });
+  if (bezi && (!ws || ws.readyState !== 1 || ctx.state !== 'running' || (!D.test && !zive))) { var w = ws; ws = null; if (w) w.close(); spadlo(); }
+});
+
 async function start() {
   $('kruh').disabled = true; stav('Připojuju');
+  chceme = true; svit();
   try {
+    if (mic && mic.getTracks().some(function (t) { return t.readyState !== 'live' || t.muted; })) { mic.getTracks().forEach(function (t) { t.stop(); }); uzel.disconnect(); mic = null; if (ctx) { ctx.close(); ctx = null; } }
     ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
     var probud = ctx.resume();
     if (!D.test && !mic) {
@@ -84,20 +99,20 @@ async function start() {
       ctx.createMediaStreamSource(mic).connect(uzel); uzel.connect(ctx.destination);
     }
     await probud;
-    ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=' + encodeURIComponent(D.token));
+    var moje = ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=' + encodeURIComponent(D.token));
     ws.onopen = function () { posli({ setup: { model: D.model } }); };
     ws.onmessage = async function (m) { zprava(JSON.parse(typeof m.data === 'string' ? m.data : await m.data.text())); };
-    ws.onclose = function (e) { console.log('ws', e.code, e.reason); if (!konec) spadlo(); };
-    try { zamek = await navigator.wakeLock.request('screen'); } catch (e) {}
+    ws.onclose = function (e) { console.log('ws', e.code, e.reason); if (!konec && ws === moje) spadlo(); };
   } catch (e) { $('kruh').disabled = false; stav(e.message || 'Nepodařilo se připojit.', 'Klepni a zkus to znovu.'); }
 }
 function spadlo() {
   bezi = false; ted = null; ztichni(); $('kruh').disabled = false; $('kruh').style.boxShadow = 'none';
-  if (text()) stav('Spojení vypadlo', 'Co jsi řekl, tu zůstalo. Klepni a pokračuj, nebo to ulož.'); else stav('Nepodařilo se připojit', 'Klepni znovu. Když to nepomůže, otevři zápis z aplikace ještě jednou.');
+  zaver = false;
+  if (text()) stav('Rozhovor se přerušil', 'Všechno, co jsi řekl, tu zůstalo. Klepni na mikrofon a budeme pokračovat.'); else stav('Nepodařilo se připojit', 'Klepni znovu. Když to nepomůže, otevři zápis z aplikace ještě jednou.');
 }
 function zprava(m) {
   if (m.setupComplete) {
-    bezi = true; stav('Poslouchám');
+    bezi = true; stav('Poslouchám', bezZamku ? 'Občas se dotkni displeje, ať se telefon nezamkne.' : '');
     var dosud = text();
     posli({ realtimeInput: { text: dosud ? 'Spojení vypadlo. Dosavadní rozhovor:\n' + dosud + '\nNavaž první otázkou, na kterou ještě nezazněla odpověď.' : 'Obchodník je připravený. Krátce ho pozdrav a polož první otázku.' } });
     return;
@@ -109,15 +124,32 @@ function zprava(m) {
     if (c.outputTranscription) pridej('Aplikace', c.outputTranscription.text);
     ((c.modelTurn || {}).parts || []).forEach(function (p) { if (p.inlineData && !konec) prehraj(p.inlineData.data); });
   }
+  if (c && c.turnComplete && zaver) dozni();
   if (m.toolCall) (m.toolCall.functionCalls || []).forEach(function (f) {
-    posli({ toolResponse: { functionResponses: [{ id: f.id, name: f.name, response: { result: 'ok' } }] } });
-    if (f.name === 'ukoncit_zapis') setTimeout(function dokonci() { hraje.length ? setTimeout(dokonci, 300) : uloz(); }, 1500);
+    var v = f.name === 'ukoncit_zapis' ? smiSkoncit(f.args || {}) : 'neznámá funkce';
+    posli({ toolResponse: { functionResponses: [{ id: f.id, name: f.name, response: { result: v || 'hotovo' } }] } });
+    if (!v) { zaver = true; setTimeout(dozni, 9000); }
   });
 }
+// Pojistka: rozhovor neskončí, dokud něco chybí nebo dokud se obchodník na něco ptá.
+var zaver = false, odmitnuto = 0;
+function smiSkoncit(a) {
+  if (a.chce_skoncit || odmitnuto >= 6) return '';
+  var jeho = radky.filter(function (r) { return r.kdo === 'Obchodník'; }), posl = jeho.length ? jeho[jeho.length - 1].t.trim() : '';
+  var chybi = (a.nezaznelo || []).filter(Boolean), v = '';
+  if (/\?$/.test(posl)) v = 'Ještě nekonči. Obchodník se tě na něco zeptal: „' + posl + '“ Odpověz mu a pokračuj.';
+  if (chybi.length) v += (v ? ' ' : 'Ještě nekonči. ') + 'Chybí: ' + chybi.join(', ') + '. Zeptej se na to po jednom.';
+  var i = radky.map(function (r) { return r.kdo; }).lastIndexOf('Obchodník'), pred = i > 0 ? radky[i - 1].t : '';
+  if (!v && !/dodat|doplnit/i.test(pred)) v = 'Ještě nekonči. Zeptej se: Chceš k tomu ještě něco dodat? A počkej na odpověď.';
+  if (v) odmitnuto++;
+  return v;
+}
+function dozni() { hraje.length ? setTimeout(dozni, 300) : uloz(); }
 function uloz() {
   if (konec) return;
   konec = true; ztichni(); $('uloz').hidden = true; $('kruh').disabled = true; $('kruh').style.boxShadow = 'none'; stav('Ukládám zápis', 'Chvilku počkej, rozděluju to do polí.');
   if (ws) ws.close();
+  chceme = false; try { if (zamek) zamek.release(); } catch (e) {}
   if (mic) mic.getTracks().forEach(function (t) { t.stop(); });
   var f = $('odeslat'); f.elements.l.value = D.listek; f.elements.text.value = text(); f.submit();
 }
