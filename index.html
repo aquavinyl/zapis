@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer"><title>Zápis ze schůzky</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#0b2540;background:#fff;font-size:17px;line-height:1.45}
+main{max-width:480px;margin:0 auto;padding:20px 20px 32px;min-height:100vh;display:flex;flex-direction:column}
+h1{font-size:20px;margin:0 0 2px}
+.kdo{color:#4a6078;margin:0 0 20px;font-size:15px}
+#stav{font-size:20px;font-weight:600;text-align:center;margin:20px 0 6px;min-height:58px}
+#kruh{width:148px;height:148px;border-radius:50%;margin:12px auto;border:0;background:#0072BC;color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:box-shadow .08s linear}
+#kruh svg{width:60px;height:60px}
+#kruh.mluvi{background:#0b2540}
+#kruh:disabled{background:#8fa3b5;cursor:default}
+.akce{display:flex;flex-direction:column;gap:10px;margin-top:16px}
+button.b,a.b{font:inherit;font-weight:600;padding:14px;border-radius:10px;border:0;background:#0072BC;color:#fff;text-align:center;text-decoration:none;cursor:pointer}
+#prepis{margin-top:22px;border-top:1px solid #dde5ec;padding-top:12px;font-size:15px;max-height:34vh;overflow:auto}
+#prepis p{margin:0 0 8px}#prepis b{color:#0072BC}#prepis .o b{color:#0b2540}
+.pozn{color:#4a6078;font-size:15px;text-align:center;margin:8px 0 0}
+[hidden]{display:none!important}
+#test{display:flex;gap:8px;margin-top:12px}#test input{flex:1;min-width:0;font:inherit;padding:10px;border:1px solid #b9c7d4;border-radius:8px}
+</style></head><body><main>
+<h1>Zápis ze schůzky</h1><p class="kdo" id="kdo"></p>
+<p id="stav" role="status" aria-live="polite"></p>
+<button id="kruh" aria-label="Začít povídat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button>
+<p class="pozn" id="pozn"></p>
+<div class="akce">
+<button class="b" id="uloz" hidden>Ukončit a uložit</button>
+</div>
+<form id="odeslat" method="post" action="https://script.google.com/a/macros/aquavinyl.cz/s/AKfycbxYolDTPRFzKyiNHfdaUBI-ZH7JXzEAmLy3fgtxuS1VSeCmA2nKUBDOdARmfZIfLzQKUg/exec" hidden><input name="l"><textarea name="text"></textarea></form>
+<form id="test" hidden><input id="tt" aria-label="Odpověď textem" autocomplete="off"><button class="b">Poslat</button></form>
+<div id="prepis" hidden></div>
+</main>
+<script>
+// Jednorázový odkaz z aplikace: #k=token &l=lístek &c=číslo zakázky &m=model. Za # se nic neposílá serveru stránky.
+var P = new URLSearchParams(location.hash.slice(1));
+var D = { token: P.get('k'), listek: P.get('l'), cislo: P.get('c'), model: P.get('m'), test: P.get('t') === '1' };
+var UL = 'aqv-zapis';
+var $ = function (i) { return document.getElementById(i); };
+var ws, ctx, mic, uzel, bezi = false, konec = false, hraje = [], dalsi = 0, radky = [], ted = null, zamek;
+function stav(t, p) { $('stav').textContent = t; $('pozn').textContent = p || ''; }
+function b64(buf) { var u = new Uint8Array(buf), s = ''; for (var i = 0; i < u.length; i += 8192) s += String.fromCharCode.apply(null, u.subarray(i, i + 8192)); return btoa(s); }
+function schovej() { try { localStorage.setItem(UL, JSON.stringify({ l: D.listek, r: radky.map(function (r) { return [r.kdo, r.t]; }) })); } catch (e) {} }
+function posli(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+function pridej(kdo, t) {
+  if (!t) return;
+  if (!ted || ted.kdo !== kdo) { ted = { kdo: kdo, t: '', p: document.createElement('p') }; ted.p.className = kdo === 'Obchodník' ? 'o' : ''; var b = document.createElement('b'); b.textContent = (kdo === 'Obchodník' ? 'Ty' : 'Aplikace') + ': '; ted.p.appendChild(b); ted.s = document.createElement('span'); ted.p.appendChild(ted.s); $('prepis').appendChild(ted.p); radky.push(ted); $('prepis').hidden = false; }
+  ted.t += t; ted.s.textContent = ted.t; $('prepis').scrollTop = 1e6; schovej();
+  if (kdo === 'Obchodník' && bezi) $('uloz').hidden = false;
+}
+function text() { return radky.map(function (r) { return r.kdo + ': ' + r.t.replace(/\s+/g, ' ').trim(); }).filter(function (x) { return !/: $/.test(x); }).join('\n'); }
+
+function prehraj(d) {
+  var s = atob(d), n = s.length >> 1, b = ctx.createBuffer(1, n, 24000), c = b.getChannelData(0);
+  for (var i = 0; i < n; i++) { var v = s.charCodeAt(2 * i) | (s.charCodeAt(2 * i + 1) << 8); c[i] = (v > 32767 ? v - 65536 : v) / 32768; }
+  var z = ctx.createBufferSource(); z.buffer = b; z.connect(ctx.destination);
+  dalsi = Math.max(dalsi, ctx.currentTime + 0.05); z.start(dalsi); dalsi += b.duration; hraje.push(z);
+  $('kruh').className = 'mluvi'; if (!konec) stav('Aplikace mluví');
+  z.onended = function () { hraje = hraje.filter(function (x) { return x !== z; }); if (!hraje.length) { $('kruh').className = ''; if (bezi && !konec) stav('Poslouchám'); } };
+}
+function ztichni() { hraje.forEach(function (z) { try { z.onended = null; z.stop(); } catch (e) {} }); hraje = []; dalsi = 0; $('kruh').className = ''; if (bezi && !konec) stav('Poslouchám'); }
+
+function vzorky(f) {
+  var max = 0, k = ctx.sampleRate / 16000, n = Math.floor(f.length / k), o = new Int16Array(n);
+  for (var i = 0; i < n; i++) {
+    var a = Math.floor(i * k), e = Math.max(a + 1, Math.floor((i + 1) * k)), s = 0;
+    for (var j = a; j < e; j++) s += f[j];
+    s /= e - a; if (Math.abs(s) > max) max = Math.abs(s);
+    o[i] = Math.max(-1, Math.min(1, s)) * 32767;
+  }
+  if (bezi && !konec) { $('kruh').style.boxShadow = hraje.length ? 'none' : '0 0 0 ' + Math.round(Math.min(1, max * 4) * 22) + 'px rgba(0,114,188,.2)'; posli({ realtimeInput: { audio: { data: b64(o.buffer), mimeType: 'audio/pcm;rate=16000' } } }); }
+}
+
+async function start() {
+  $('kruh').disabled = true; stav('Připojuju');
+  try {
+    ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+    var probud = ctx.resume();
+    if (!D.test && !mic) {
+      try { mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+      catch (e) { throw new Error(e.name === 'NotAllowedError' ? 'Telefon nepustil mikrofon. Povol ho pro tuhle stránku a zkus to znovu.' : 'Mikrofon tu nejde zapnout (' + e.name + ').'); }
+      uzel = ctx.createScriptProcessor(2048, 1, 1);
+      uzel.onaudioprocess = function (e) { vzorky(e.inputBuffer.getChannelData(0)); };
+      ctx.createMediaStreamSource(mic).connect(uzel); uzel.connect(ctx.destination);
+    }
+    await probud;
+    ws = new WebSocket('wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContentConstrained?access_token=' + encodeURIComponent(D.token));
+    ws.onopen = function () { posli({ setup: { model: D.model } }); };
+    ws.onmessage = async function (m) { zprava(JSON.parse(typeof m.data === 'string' ? m.data : await m.data.text())); };
+    ws.onclose = function (e) { console.log('ws', e.code, e.reason); if (!konec) spadlo(); };
+    try { zamek = await navigator.wakeLock.request('screen'); } catch (e) {}
+  } catch (e) { $('kruh').disabled = false; stav(e.message || 'Nepodařilo se připojit.', 'Klepni a zkus to znovu.'); }
+}
+function spadlo() {
+  bezi = false; ted = null; ztichni(); $('kruh').disabled = false; $('kruh').style.boxShadow = 'none';
+  if (text()) stav('Spojení vypadlo', 'Co jsi řekl, tu zůstalo. Klepni a pokračuj, nebo to ulož.'); else stav('Nepodařilo se připojit', 'Klepni znovu. Když to nepomůže, otevři zápis z aplikace ještě jednou.');
+}
+function zprava(m) {
+  if (m.setupComplete) {
+    bezi = true; stav('Poslouchám');
+    var dosud = text();
+    posli({ realtimeInput: { text: dosud ? 'Spojení vypadlo. Dosavadní rozhovor:\n' + dosud + '\nNavaž první otázkou, na kterou ještě nezazněla odpověď.' : 'Obchodník je připravený. Krátce ho pozdrav a polož první otázku.' } });
+    return;
+  }
+  var c = m.serverContent;
+  if (c) {
+    if (c.interrupted) ztichni();
+    if (c.inputTranscription) pridej('Obchodník', c.inputTranscription.text);
+    if (c.outputTranscription) pridej('Aplikace', c.outputTranscription.text);
+    ((c.modelTurn || {}).parts || []).forEach(function (p) { if (p.inlineData && !konec) prehraj(p.inlineData.data); });
+  }
+  if (m.toolCall) (m.toolCall.functionCalls || []).forEach(function (f) {
+    posli({ toolResponse: { functionResponses: [{ id: f.id, name: f.name, response: { result: 'ok' } }] } });
+    if (f.name === 'ukoncit_zapis') setTimeout(function dokonci() { hraje.length ? setTimeout(dokonci, 300) : uloz(); }, 1500);
+  });
+}
+function uloz() {
+  if (konec) return;
+  konec = true; ztichni(); $('uloz').hidden = true; $('kruh').disabled = true; $('kruh').style.boxShadow = 'none'; stav('Ukládám zápis', 'Chvilku počkej, rozděluju to do polí.');
+  if (ws) ws.close();
+  if (mic) mic.getTracks().forEach(function (t) { t.stop(); });
+  var f = $('odeslat'); f.elements.l.value = D.listek; f.elements.text.value = text(); f.submit();
+}
+$('kruh').onclick = function () { if (!bezi) start(); };
+$('uloz').onclick = uloz;
+window.addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });
+if (!D.token || !D.listek) { stav('Otevři zápis z aplikace', 'V AQV Foto klepni u zakázky na zápis.'); $('kruh').hidden = true; }
+else {
+  $('kdo').textContent = 'Zakázka ' + D.cislo;
+  stav('Klepni a povídej', 'Budu se ptát, ty jen odpovídej. Jména a telefony neříkej, zapisuje to umělá inteligence od Googlu.');
+  try { var u = JSON.parse(localStorage.getItem(UL) || 'null'); if (u && u.l === D.listek && u.r.length) { u.r.forEach(function (x) { ted = null; pridej(x[0], x[1]); }); ted = null; $('uloz').hidden = false; stav('Rozhovor není uložený', 'Klepni na mikrofon a pokračuj, nebo ho ulož.'); } } catch (e) {}
+}
+if (D.test) { $('test').hidden = false; $('test').onsubmit = function (e) { e.preventDefault(); var v = $('tt').value.trim(); if (!v) return; ztichni(); pridej('Obchodník', v); posli({ realtimeInput: { text: v } }); $('tt').value = ''; }; }
+</script></body></html>
